@@ -285,6 +285,30 @@ def nans_to_dict(counts: list[int], req_id_to_index: dict[str, int]) -> dict[str
     }
 
 
+def order_encoder_outputs(
+    encoder_outputs: list[torch.Tensor],
+    scheduled_encoder_inputs: dict[str, list[int]],
+    req_id_to_index: dict[str, int],
+) -> list[torch.Tensor]:
+    """Put encoder outputs in the order the decoder reads them.
+
+    The encoder runs in scheduling order. The cross-attention layers read the
+    concatenated outputs in batch-slot order. The two differ once a new request
+    takes a slot freed by a finished one, and without this sort requests then
+    decode each other's audio.
+    """
+    req_ids = [r for r, ids in scheduled_encoder_inputs.items() for _ in ids]
+    if len(req_ids) != len(encoder_outputs):
+        logger.error(
+            "Cannot order encoder outputs: %d inputs scheduled, %d outputs",
+            len(req_ids),
+            len(encoder_outputs),
+        )
+        return encoder_outputs
+    order = sorted(range(len(req_ids)), key=lambda i: req_id_to_index[req_ids[i]])
+    return [encoder_outputs[i] for i in order]
+
+
 # Wrapper for ModelRunnerOutput to support overlapped execution.
 class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
     def __init__(
@@ -3643,7 +3667,11 @@ class GPUModelRunner(
             # simpler, because the outputs are just passed to the decoder.
             # We are not doing any prompt replacement. We also will only
             # ever have a single encoder input.
-            encoder_outputs = self._execute_mm_encoder(scheduler_output)
+            encoder_outputs = order_encoder_outputs(
+                self._execute_mm_encoder(scheduler_output),
+                scheduler_output.scheduled_encoder_inputs,
+                self.input_batch.req_id_to_index,
+            )
             model_kwargs.update({"encoder_outputs": encoder_outputs})
 
         return (
